@@ -1,177 +1,429 @@
-// ==UserScript==
-// @name         Demolition Bridge V4
-// @version      4.0
-// @match        https://jeu.video/*
-// @run-at       document-start
-// @grant        GM_xmlhttpRequest
-// @grant        unsafeWindow
-// @connect      127.0.0.1
-// ==/UserScript==
+const http = require('http');
+const { chromium } = require('playwright');
 
-(() => {
-    'use strict';
+let position = null;
 
-    let camera = null;
-    let actif = false;
-    let envoi = false;
-    let etat = 'En attente';
-    let position = null;
+const CONFIG = {
+    port: 8080,
+    salon: process.env.DM_SALON?.trim() || 'Démolition',
+    nombreBots: 50,
+largeur: 320,
+hauteur: 180,
+    distanceArret: 150,
+    intervalle: 200,
+    intervalleEspace: 100,
+    expiration: 2000,
+    headless: true,
+    delaiRespawn: 1500,
+    delaiLancement: 3000
+};
 
-    // Lecture de la camera du jeu
-    const P = unsafeWindow.CanvasRenderingContext2D.prototype;
-    const arc = P.arc;
+// SERVEUR HTTP
 
-    P.arc = function(x, y, r, ...args) {
+const serveur = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
 
-        if (
-            r <= 20 &&
-            this.canvas.width > 250 &&
-            this.canvas.width !== this.canvas.height
-        ) {
-            const m = this.getTransform();
+    if (req.url === '/test' && req.method === 'GET') {
+        return res.end(JSON.stringify({ status: 'OK' }));
+    }
 
-            if (m.a && m.d) {
-                camera = {
-                    a: m.a,
-                    d: m.d,
-                    e: m.e,
-                    f: m.f,
-                    w: this.canvas.width,
-                    h: this.canvas.height,
+    if (req.url === '/position' && req.method === 'POST') {
+        let body = '';
+
+        req.on('data', chunk => {
+            body += chunk;
+            if (body.length > 4096) req.destroy();
+        });
+
+        req.on('end', () => {
+            try {
+                const data = JSON.parse(body);
+
+                if (!Number.isFinite(data.x) ||
+                    !Number.isFinite(data.y)) {
+                    throw new Error('Position invalide');
+                }
+
+                position = {
+                    x: data.x,
+                    y: data.y,
                     date: Date.now()
                 };
-            }
-        }
 
-        return arc.call(this, x, y, r, ...args);
-    };
+                res.end(JSON.stringify({ status: 'OK' }));
 
-    function lirePosition() {
-
-        if (!camera) return null;
-
-        if (Date.now() - camera.date > 2000) {
-            return null;
-        }
-
-        return {
-            x: Math.round(
-                (camera.w / 2 - camera.e) / camera.a
-            ),
-            y: Math.round(
-                (camera.h / 2 - camera.f) / camera.d
-            )
-        };
-    }
-
-    // Transmission des coordonnees
-    function transmettre() {
-
-        if (!actif || envoi) return;
-
-        position = lirePosition();
-
-        if (!position) {
-            etat = 'Camera introuvable';
-            return;
-        }
-
-        envoi = true;
-
-        GM_xmlhttpRequest({
-            method: 'POST',
-            url: 'http://127.0.0.1:8080/position',
-
-            headers: {
-                'Content-Type': 'application/json'
-            },
-
-            data: JSON.stringify(position),
-            timeout: 2000,
-
-            onload: response => {
-                envoi = false;
-
-                etat = response.status === 200
-                    ? 'CONNECTE'
-                    : 'Erreur HTTP ' + response.status;
-            },
-
-            onerror: () => {
-                envoi = false;
-                etat = 'ERREUR';
-            },
-
-            ontimeout: () => {
-                envoi = false;
-                etat = 'TIMEOUT';
+            } catch {
+                res.statusCode = 400;
+                res.end(JSON.stringify({ status: 'ERROR' }));
             }
         });
+
+        return;
     }
 
-    // Interface
-    const panneau = document.createElement('div');
+    if (req.url === '/position' && req.method === 'GET') {
+        return res.end(JSON.stringify(position));
+    }
 
-    panneau.style.cssText = `
-        position:fixed;
-        top:60px;
-        left:20px;
-        z-index:2147483647;
-        background:#000;
-        color:#00ff00;
-        border:2px solid #00ff00;
-        padding:15px;
-        font:14px monospace;
-    `;
+    res.statusCode = 404;
+    res.end(JSON.stringify({ status: 'NOT_FOUND' }));
+});
 
-    const infos = document.createElement('div');
+function attendre(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-    infos.style.whiteSpace = 'pre-line';
+// AFFICHAGE CMD
 
-    const bouton = document.createElement('button');
+function log(id, ...messages) {
+    if (messages[0] === 'SUIVI ACTIF') return;
+    if (messages[0] === 'En attente des positions...') return;
 
-    bouton.style.cssText = `
-        margin-top:10px;
-        padding:8px;
-        width:100%;
-        background:#175d28;
-        color:white;
-        cursor:pointer;
-    `;
+    console.log(`[BOT ${id}]`, ...messages);
+}
 
-    bouton.onclick = () => {
-        actif = !actif;
-        etat = actif ? 'Connexion...' : 'Arrete';
-        bouton.blur();
-    };
+// GESTION DES COOKIES
 
-    panneau.appendChild(infos);
-    panneau.appendChild(bouton);
+async function gererCookies(page, id) {
+    const debut = Date.now();
 
-    setInterval(() => {
+    while (Date.now() - debut < 20000) {
+        for (const frame of page.frames()) {
+            try {
+                const bouton = frame.getByText(
+                    /continuer\s+sans\s+accepter/i
+                ).first();
 
-        if (!document.body) return;
+                if (await bouton.isVisible()) {
+                    await bouton.click({
+                        timeout: 2000
+                    });
 
-        if (!panneau.isConnected) {
-            document.body.appendChild(panneau);
+                    log(id, 'Cookies refuses');
+
+                    await attendre(1000);
+
+                    return true;
+                }
+            } catch {}
         }
 
-        position = lirePosition();
+        await attendre(500);
+    }
 
-        infos.textContent = [
-            'DEMOLITION BRIDGE V4',
-            'Node.js : ' + etat,
-            'Transmission : ' + (actif ? 'ON' : 'OFF'),
-            'X : ' + (position ? position.x : '-'),
-            'Y : ' + (position ? position.y : '-')
-        ].join('\n');
+    return false;
+}
 
-        bouton.textContent = actif
-            ? 'STOP'
-            : 'ACTIVER PRINCIPAL';
+// CONNEXION AUTOMATIQUE
 
-    }, 250);
+async function rejoindrePartie(page, id) {
+    log(id, 'Ouverture de Agar.io...');
 
-    setInterval(transmettre, 200);
+    await page.goto('https://jeu.video/agario/', {
+        waitUntil: 'domcontentloaded'
+    });
 
-})();
+    await gererCookies(page, id);
+
+    log(id, 'Selection du salon : ' + CONFIG.salon);
+
+    await page.getByText(
+        CONFIG.salon,
+        { exact: true }
+    ).first().click({
+        timeout: 30000
+    });
+
+    await page.getByRole('button', {
+        name: 'JOUER',
+        exact: true
+    }).click({
+        timeout: 30000
+    });
+
+    log(id, 'Connexion demandee');
+}
+
+// CALCUL DE DIRECTION
+
+function calculerDirection(moi, cible) {
+    const dx = cible.x - moi.x;
+    const dy = cible.y - moi.y;
+
+    const distance = Math.hypot(dx, dy);
+
+    const cx = CONFIG.largeur / 2;
+    const cy = CONFIG.hauteur / 2;
+
+    if (distance <= CONFIG.distanceArret) {
+        return { x: cx, y: cy, distance };
+    }
+
+    const rayon = Math.min(
+        CONFIG.largeur,
+        CONFIG.hauteur
+    ) * 0.4;
+
+    return {
+        x: cx + dx / distance * rayon,
+        y: cy + dy / distance * rayon,
+        distance
+    };
+}
+
+// CLIENT SECONDAIRE
+
+async function lancerBot(navigateur, id) {
+    const contexte = await navigateur.newContext({
+        viewport: {
+            width: CONFIG.largeur,
+            height: CONFIG.hauteur
+        }
+    });
+
+    const page = await contexte.newPage();
+
+    try {
+        await page.addInitScript(() => {
+            window.botCamera = null;
+
+            const P = CanvasRenderingContext2D.prototype;
+            const arc = P.arc;
+
+            P.arc = function(x, y, r, ...args) {
+                if (
+                    r <= 20 &&
+                    this.canvas.width > 250 &&
+                    this.canvas.width !== this.canvas.height
+                ) {
+                    const m = this.getTransform();
+
+                    if (m.a && m.d) {
+                        window.botCamera = {
+                            x: Math.round(
+                                (this.canvas.width / 2 - m.e) / m.a
+                            ),
+                            y: Math.round(
+                                (this.canvas.height / 2 - m.f) / m.d
+                            ),
+                            date: Date.now()
+                        };
+                    }
+                }
+
+                return arc.call(this, x, y, r, ...args);
+            };
+        });
+
+        await rejoindrePartie(page, id);
+
+        log(id, 'Client HEADLESS initialise');
+        log(id, 'Suivi + ESPACE actifs');
+
+        let dernierRespawn = 0;
+        let dernierEspace = 0;
+
+        let nombreMorts = 0;
+        let nombreEspaces = 0;
+
+        let enMouvement = false;
+        let respawnEnCours = false;
+
+        while (!page.isClosed()) {
+            try {
+                const maintenant = Date.now();
+
+                // DETECTION DE LA MORT
+
+                let boutonRejouer = page.getByRole(
+                    'button',
+                    { name: /rejouer/i }
+                ).first();
+
+                if (!(await boutonRejouer.isVisible())) {
+                    boutonRejouer = page.getByText(
+                        /^\s*REJOUER\s*$/i
+                    ).first();
+                }
+
+                const mort = await boutonRejouer.isVisible();
+
+                if (mort) {
+                    if (!respawnEnCours) {
+                        nombreMorts++;
+                        respawnEnCours = true;
+
+                        log(
+                            id,
+                            'MORT DETECTEE - Total :',
+                            nombreMorts
+                        );
+                    }
+
+                    if (
+                        maintenant - dernierRespawn >=
+                        CONFIG.delaiRespawn
+                    ) {
+                        dernierRespawn = maintenant;
+
+                        await page.mouse.move(
+                            CONFIG.largeur / 2,
+                            CONFIG.hauteur / 2
+                        );
+
+                        enMouvement = false;
+
+                        await page.evaluate(() => {
+                            window.botCamera = null;
+                        });
+
+                        await boutonRejouer.click({
+                            timeout: 3000
+                        });
+
+                        await attendre(CONFIG.delaiRespawn);
+                    }
+
+                    await attendre(CONFIG.intervalle);
+
+                    continue;
+                }
+
+                // RECUPERATION DES COORDONNEES
+
+                const secondaire = await page.evaluate(() => {
+                    return window.botCamera;
+                });
+
+                const cameraValide =
+                    secondaire &&
+                    Number.isFinite(secondaire.x) &&
+                    Number.isFinite(secondaire.y) &&
+                    maintenant - secondaire.date < CONFIG.expiration;
+
+                if (respawnEnCours && cameraValide) {
+                    respawnEnCours = false;
+
+                    log(id, 'REAPPARITION DETECTEE');
+                }
+
+                // SUIVI AUTOMATIQUE
+
+                const positionsValides =
+                    cameraValide &&
+                    position &&
+                    maintenant - position.date < CONFIG.expiration;
+
+                if (positionsValides) {
+                    const direction = calculerDirection(
+                        secondaire,
+                        position
+                    );
+
+                    await page.mouse.move(
+                        direction.x,
+                        direction.y
+                    );
+
+                    enMouvement = true;
+
+                    // ESPACE AUTOMATIQUE
+
+                    if (
+                        maintenant - dernierEspace >=
+                        CONFIG.intervalleEspace
+                    ) {
+                        await page.keyboard.press('Space');
+
+                        dernierEspace = maintenant;
+
+                        nombreEspaces++;
+                    }
+
+                } else {
+                    if (enMouvement) {
+                        await page.mouse.move(
+                            CONFIG.largeur / 2,
+                            CONFIG.hauteur / 2
+                        );
+
+                        enMouvement = false;
+                    }
+                }
+
+            } catch (erreur) {
+                log(id, 'Erreur :', erreur.message);
+            }
+
+            await attendre(CONFIG.intervalle);
+        }
+
+    } catch (erreur) {
+        log(id, 'Erreur client :', erreur.message);
+
+        if (!page.isClosed()) {
+            await page.screenshot({
+                path: `erreur-bot-${id}.png`
+            }).catch(() => {});
+        }
+
+    } finally {
+        await contexte.close();
+
+        log(id, 'Client ferme');
+    }
+}
+
+// GESTIONNAIRE DES BOTS
+
+async function lancerBots() {
+    const navigateur = await chromium.launch({
+        headless: CONFIG.headless
+    });
+
+    const bots = [];
+
+    for (let id = 1; id <= CONFIG.nombreBots; id++) {
+        log(id, 'Lancement...');
+
+        bots.push(
+            lancerBot(navigateur, id).catch(erreur => {
+                log(id, 'Erreur fatale :', erreur.message);
+            })
+        );
+
+        if (id < CONFIG.nombreBots) {
+            await attendre(CONFIG.delaiLancement);
+        }
+    }
+
+    await Promise.allSettled(bots);
+
+    await navigateur.close();
+}
+
+// DEMARRAGE
+
+serveur.listen(CONFIG.port, '127.0.0.1', () => {
+    console.log('================================');
+    console.log('      DEMOLITION MANAGER V4');
+    console.log('================================');
+    console.log('Serveur HTTP actif');
+    console.log('Mode HEADLESS active');
+    console.log('Salon :', CONFIG.salon);
+    console.log('Nombre de bots :', CONFIG.nombreBots);
+    console.log('Resolution : 640x360');
+    console.log('Mode economique active');
+    console.log('================================');
+
+    lancerBots().catch(console.error);
+});
+
+serveur.on('error', erreur => {
+    console.error('Erreur serveur :', erreur.message);
+});
+
+process.on('SIGINT', () => {
+    console.log('\nArret du gestionnaire...');
+    process.exit(0);
+});
