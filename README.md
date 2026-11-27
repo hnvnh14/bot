@@ -7,8 +7,8 @@ const CONFIG = {
     port: 8080,
     salon: process.env.DM_SALON?.trim() || 'Démolition',
     nombreBots: 50,
-largeur: 320,
-hauteur: 180,
+    largeur: 320,
+    hauteur: 180,
     distanceArret: 150,
     intervalle: 200,
     intervalleEspace: 100,
@@ -125,6 +125,16 @@ async function rejoindrePartie(page, id) {
 
     await gererCookies(page, id);
 
+    // FERMETURE FENETRE BLACK FRIDAY
+
+    log(id, 'Fermeture de la fenetre promotionnelle...');
+
+    await attendre(1500);
+
+    await page.mouse.click(272, 48).catch(() => {});
+
+    await attendre(1500);
+
     log(id, 'Selection du salon : ' + CONFIG.salon);
 
     await page.getByText(
@@ -142,6 +152,8 @@ async function rejoindrePartie(page, id) {
     });
 
     log(id, 'Connexion demandee');
+
+    await attendre(5000);
 }
 
 // CALCUL DE DIRECTION
@@ -174,10 +186,15 @@ function calculerDirection(moi, cible) {
 // CLIENT SECONDAIRE
 
 async function lancerBot(navigateur, id) {
+    const port = 30000 + ((id - 1) % 10) + 1;
+
     const contexte = await navigateur.newContext({
         viewport: {
             width: CONFIG.largeur,
             height: CONFIG.hauteur
+        },
+        proxy: {
+            server: `http://127.0.0.1:${port}`
         }
     });
 
@@ -427,3 +444,5 @@ process.on('SIGINT', () => {
     console.log('\nArret du gestionnaire...');
     process.exit(0);
 });
+
+c'est où que ça gère l'ouverture de la page ?
